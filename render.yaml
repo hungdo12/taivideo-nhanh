@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: taivideo-nhanh
+    name: aismartdownload
     runtime: docker
     plan: free
     healthCheckPath: /api/health

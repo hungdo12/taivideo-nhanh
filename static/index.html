@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tải Video Đa Nền Tảng</title>
+  <style>
+    :root {
+      --bg-1: #0b1020;
+      --bg-2: #121a33;
+      --card: rgba(255, 255, 255, 0.06);
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #f3f6ff;
+      --muted: #9aa7c7;
+      --accent: #6366f1;
+      --accent-2: #ec4899;
+      --ok: #10b981;
+      --err: #f43f5e;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      color: var(--text);
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 15% 15%, rgba(99, 102, 241, 0.28), transparent 40%),
+        radial-gradient(circle at 85% 20%, rgba(236, 72, 153, 0.22), transparent 40%),
+        linear-gradient(160deg, var(--bg-1), var(--bg-2));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 680px;
+    }
+
+    .header {
+      text-align: center;
+      margin-bottom: 24px;
+    }
+
+    .header h1 {
+      font-size: clamp(1.7rem, 4vw, 2.3rem);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      background: linear-gradient(90deg, #fff, #c7d2fe, #fbcfe8);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      margin-bottom: 8px;
+    }
+
+    .header p {
+      color: var(--muted);
+      font-size: 0.98rem;
+    }
+
+    .platforms {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-top: 14px;
+    }
+
+    .badge {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: #dbe4ff;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid var(--border);
+      padding: 5px 11px;
+      border-radius: 999px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border-radius: 22px;
+      padding: 22px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+    }
+
+    .input-group {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .input-wrap {
+      position: relative;
+      flex: 1 1 320px;
+    }
+
+    input[type="text"] {
+      width: 100%;
+      height: 54px;
+      padding: 0 84px 0 16px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: rgba(8, 12, 26, 0.72);
+      color: var(--text);
+      font-size: 0.98rem;
+      outline: none;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+
+    input[type="text"]:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.25);
+    }
+
+    input[type="text"]::placeholder {
+      color: #6b789a;
+    }
+
+    .paste-btn {
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.1);
+      color: var(--text);
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+
+    .paste-btn:hover { background: rgba(255, 255, 255, 0.18); }
+
+    .primary-btn {
+      height: 54px;
+      padding: 0 24px;
+      border: none;
+      border-radius: 14px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #fff;
+      font-size: 0.98rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform 0.12s, opacity 0.2s;
+      white-space: nowrap;
+      flex: 0 0 auto;
+    }
+
+    .primary-btn:hover { opacity: 0.93; }
+    .primary-btn:active { transform: scale(0.98); }
+    .primary-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .status {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      font-size: 0.9rem;
+      display: none;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .status.show { display: flex; }
+    .status.info { background: rgba(99, 102, 241, 0.16); border: 1px solid rgba(99, 102, 241, 0.35); color: #dbe4ff; }
+    .status.error { background: rgba(244, 63, 94, 0.16); border: 1px solid rgba(244, 63, 94, 0.4); color: #fecdd3; }
+    .status.success { background: rgba(16, 185, 129, 0.16); border: 1px solid rgba(16, 185, 129, 0.4); color: #d1fae5; }
+
+    .spinner {
+      width: 18px;
+      height: 18px;
+      border: 2.5px solid rgba(255, 255, 255, 0.25);
+      border-top-color: #fff;
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .result {
+      margin-top: 20px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      display: none;
+    }
+
+    .result.show { display: block; }
+
+    .preview {
+      display: flex;
+      gap: 16px;
+      align-items: center;
+      margin-bottom: 18px;
+    }
+
+    .thumb {
+      width: 128px;
+      height: 88px;
+      object-fit: cover;
+      border-radius: 12px;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .meta { min-width: 0; flex: 1; }
+
+    .meta-tag {
+      display: inline-block;
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #c7d2fe;
+      background: rgba(99, 102, 241, 0.22);
+      padding: 3px 9px;
+      border-radius: 999px;
+      margin-bottom: 6px;
+    }
+
+    .meta h2 {
+      font-size: 1rem;
+      font-weight: 700;
+      line-height: 1.35;
+      margin-bottom: 5px;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .meta-sub {
+      color: var(--muted);
+      font-size: 0.84rem;
+    }
+
+    .actions {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .dl-btn {
+      padding: 13px 14px;
+      border-radius: 13px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text);
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, transform 0.12s;
+      text-align: center;
+    }
+
+    .dl-btn:hover { background: rgba(255, 255, 255, 0.16); }
+    .dl-btn:active { transform: scale(0.98); }
+    .dl-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .dl-btn.main {
+      grid-column: span 2;
+      background: linear-gradient(135deg, #10b981, #059669);
+      border-color: transparent;
+      font-size: 0.98rem;
+      font-weight: 700;
+    }
+
+    .dl-btn.main:hover { opacity: 0.92; }
+
+    .footer {
+      text-align: center;
+      margin-top: 20px;
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+
+    @media (max-width: 520px) {
+      .primary-btn { width: 100%; }
+      .preview { flex-direction: column; align-items: flex-start; }
+      .thumb { width: 100%; height: 170px; }
+      .actions { grid-template-columns: 1fr; }
+      .dl-btn.main { grid-column: span 1; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>Tải Video Đa Nền Tảng</h1>
+      <p>Dán link vào bên dưới rồi bấm tải về máy, không logo, không quảng cáo.</p>
+      <div class="platforms">
+        <span class="badge">TikTok</span>
+        <span class="badge">YouTube</span>
+        <span class="badge">Facebook</span>
+        <span class="badge">Instagram</span>
+        <span class="badge">X / Twitter</span>
+        <span class="badge">Douyin</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="input-group">
+        <div class="input-wrap">
+          <input
+            id="urlInput"
+            type="text"
+            placeholder="Dán link TikTok, Facebook, YouTube..."
+            autocomplete="off"
+          />
+          <button id="pasteBtn" class="paste-btn" type="button">Dán</button>
+        </div>
+        <button id="fetchBtn" class="primary-btn" type="button">Lấy video</button>
+      </div>
+
+      <div id="statusBox" class="status"></div>
+
+      <div id="resultBox" class="result">
+        <div class="preview">
+          <img id="thumbImg" class="thumb" src="" alt="Thumbnail" />
+          <div class="meta">
+            <span id="platformTag" class="meta-tag">Video</span>
+            <h2 id="videoTitle">Tiêu đề video</h2>
+            <div id="videoSub" class="meta-sub"></div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button class="dl-btn main" data-mode="hd">Tải Video HD (MP4)</button>
+          <button class="dl-btn" data-mode="720p">Tải Bản Nhẹ 720p</button>
+          <button class="dl-btn" data-mode="best">Chất Lượng Gốc</button>
+          <button class="dl-btn" data-mode="mp3" style="grid-column: span 2;">Chỉ Tải Nhạc (MP3)</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      Hỗ trợ cả điện thoại và máy tính. Chỉ cần dán link là tải.
+    </div>
+  </div>
+
+  <script>
+    const urlInput = document.getElementById("urlInput");
+    const pasteBtn = document.getElementById("pasteBtn");
+    const fetchBtn = document.getElementById("fetchBtn");
+    const statusBox = document.getElementById("statusBox");
+    const resultBox = document.getElementById("resultBox");
+    const thumbImg = document.getElementById("thumbImg");
+    const platformTag = document.getElementById("platformTag");
+    const videoTitle = document.getElementById("videoTitle");
+    const videoSub = document.getElementById("videoSub");
+    const dlButtons = document.querySelectorAll(".dl-btn");
+
+    let currentUrl = "";
+
+    function showStatus(type, text, loading = false) {
+      statusBox.className = "status show " + type;
+      statusBox.innerHTML = (loading ? '<span class="spinner"></span>' : "") + `<span>${text}</span>`;
+    }
+
+    function hideStatus() {
+      statusBox.className = "status";
+      statusBox.innerHTML = "";
+    }
+
+    pasteBtn.addEventListener("click", async () => {
+      if (urlInput.value.trim()) {
+        urlInput.value = "";
+        pasteBtn.textContent = "Dán";
+        resultBox.classList.remove("show");
+        hideStatus();
+        urlInput.focus();
+        return;
+      }
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          urlInput.value = text.trim();
+          pasteBtn.textContent = "Xóa";
+          fetchInfo();
+        }
+      } catch {
+        urlInput.focus();
+        showStatus("info", "Hãy nhấn giữ ô nhập và chọn Dán (Ctrl+V).");
+      }
+    });
+
+    urlInput.addEventListener("input", () => {
+      pasteBtn.textContent = urlInput.value.trim() ? "Xóa" : "Dán";
+    });
+
+    urlInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") fetchInfo();
+    });
+
+    fetchBtn.addEventListener("click", fetchInfo);
+
+    async function fetchInfo() {
+      const raw = urlInput.value.trim();
+      if (!raw) {
+        showStatus("error", "Bạn chưa dán link video.");
+        return;
+      }
+
+      fetchBtn.disabled = true;
+      resultBox.classList.remove("show");
+      showStatus("info", "Đang kiểm tra link video...", true);
+
+      try {
+        const res = await fetch("/api/info", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: raw }),
+        });
+        const payload = await res.json();
+        if (!res.ok || !payload.ok) {
+          throw new Error(payload.detail || "Không thể lấy thông tin video.");
+        }
+
+        const info = payload.data;
+        currentUrl = info.webpage_url || raw;
+        platformTag.textContent = info.platform || "Video";
+        videoTitle.textContent = info.title || "Video";
+        const parts = [];
+        if (info.uploader) parts.push(info.uploader);
+        if (info.duration) parts.push("Thời lượng: " + info.duration);
+        videoSub.textContent = parts.join(" • ");
+
+        if (info.thumbnail) {
+          thumbImg.src = info.thumbnail;
+          thumbImg.style.display = "block";
+        } else {
+          thumbImg.style.display = "none";
+        }
+
+        hideStatus();
+        resultBox.classList.add("show");
+      } catch (err) {
+        showStatus("error", err.message || "Có lỗi xảy ra, vui lòng thử lại.");
+      } finally {
+        fetchBtn.disabled = false;
+      }
+    }
+
+    dlButtons.forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!currentUrl) return;
+        const mode = btn.getAttribute("data-mode");
+        dlButtons.forEach((b) => (b.disabled = true));
+        showStatus("info", "Đang xử lý và chuẩn bị file tải về máy (có thể mất vài giây)...", true);
+
+        try {
+          const downloadUrl = `/api/download?url=${encodeURIComponent(currentUrl)}&mode=${encodeURIComponent(mode)}`;
+          const res = await fetch(downloadUrl);
+          if (!res.ok) {
+            let errText = "Tải file thất bại.";
+            try {
+              const j = await res.json();
+              if (j.detail) errText = j.detail;
+            } catch {}
+            throw new Error(errText);
+          }
+
+          const blob = await res.blob();
+          const disposition = res.headers.get("Content-Disposition") || "";
+          let filename = mode === "mp3" ? "audio.mp3" : "video.mp4";
+          const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+          const asciiMatch = disposition.match(/filename="([^"]+)"/i);
+          if (utf8Match && utf8Match[1]) {
+            filename = decodeURIComponent(utf8Match[1]);
+          } else if (asciiMatch && asciiMatch[1]) {
+            filename = asciiMatch[1];
+          }
+
+          const objectUrl = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = objectUrl;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+
+          showStatus("success", "Đã tải xong! Kiểm tra thư mục Tải xuống (Downloads) trên máy.");
+        } catch (err) {
+          showStatus("error", err.message || "Không thể tải video này.");
+        } finally {
+          dlButtons.forEach((b) => (b.disabled = false));
+        }
+      });
+    });
+  </script>
+</body>
+</html>

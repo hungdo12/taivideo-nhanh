@@ -1,8 +1,12 @@
 import asyncio
+import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -19,7 +23,13 @@ STATIC_DIR = BASE_DIR / "static"
 TEMP_ROOT = Path(tempfile.gettempdir()) / "multi_video_dl_cache"
 TEMP_ROOT.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Tai Video Da Nen Tang", version="1.0.0")
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+app = FastAPI(title="AISmartDownload", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -37,7 +47,6 @@ def validate_url(raw_url: str) -> str:
     url = raw_url.strip()
     if not url:
         raise HTTPException(status_code=400, detail="Vui lòng dán đường link video.")
-    # Extract first URL if user pasted share text from TikTok/Facebook
     match = re.search(r"https?://[^\s]+", url)
     if match:
         url = match.group(0).rstrip(".,;!)")
@@ -86,6 +95,102 @@ def detect_platform(extractor: str, url: str) -> str:
     return extractor or "Video"
 
 
+def _probe_streams(file_path: Path) -> tuple[str | None, str | None]:
+    """Return (video_codec, audio_codec) using ffprobe."""
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name",
+                "-of",
+                "json",
+                str(file_path),
+            ],
+            text=True,
+            timeout=15,
+        )
+        data = json.loads(out)
+        vcodec = None
+        acodec = None
+        for stream in data.get("streams", []):
+            stype = stream.get("codec_type")
+            sname = (stream.get("codec_name") or "").lower()
+            if stype == "video" and not vcodec:
+                vcodec = sname
+            elif stype == "audio" and not acodec:
+                acodec = sname
+        return vcodec, acodec
+    except Exception:
+        return None, None
+
+
+def _ensure_compatible_mp4(src_path: Path, job_dir: Path) -> Path:
+    """Ensure the downloaded video has a real video stream encoded in universal H.264 + AAC."""
+    vcodec, acodec = _probe_streams(src_path)
+    if not vcodec:
+        raise RuntimeError(
+            "Link này không có luồng video (thường là bài đăng ảnh + nhạc nền của TikTok)."
+        )
+
+    need_v_transcode = vcodec != "h264"
+    need_a_transcode = bool(acodec) and acodec not in ("aac", "mp3")
+    if not need_v_transcode and not need_a_transcode and src_path.suffix.lower() == ".mp4":
+        return src_path
+
+    out_path = job_dir / "compatible.mp4"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+    ]
+    if need_v_transcode:
+        cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"])
+    else:
+        cmd.extend(["-c:v", "copy"])
+
+    if need_a_transcode:
+        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+    else:
+        cmd.extend(["-c:a", "copy"])
+
+    cmd.extend(["-movflags", "+faststart", str(out_path)])
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+        raise RuntimeError("Lỗi xử lý định dạng video sang MP4 chuẩn.")
+    return out_path
+
+
+def _download_tiktok_fallback(url: str, job_dir: Path) -> tuple[Path, str] | None:
+    """Fallback via TikWM API for TikTok links when yt-dlp fails or hits photo posts."""
+    try:
+        api_url = "https://www.tikwm.com/api/?hd=1&url=" + urllib.parse.quote(url, safe="")
+        req = urllib.request.Request(api_url, headers={"User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if payload.get("code") != 0 or not payload.get("data"):
+            return None
+        data = payload["data"]
+        video_url = data.get("hdplay") or data.get("play") or data.get("wmplay")
+        if not video_url or data.get("images"):
+            return None
+        out_path = job_dir / "tikwm.mp4"
+        vreq = urllib.request.Request(video_url, headers={"User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(vreq, timeout=45) as vresp, out_path.open("wb") as f:
+            shutil.copyfileobj(vresp, f)
+        title = sanitize_filename(data.get("title") or "tiktok_video")
+        return out_path, title
+    except Exception:
+        return None
+
+
 def _extract_info_sync(url: str) -> dict:
     ydl_opts = {
         "quiet": True,
@@ -93,13 +198,7 @@ def _extract_info_sync(url: str) -> dict:
         "noplaylist": True,
         "skip_download": True,
         "socket_timeout": 20,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            )
-        },
+        "http_headers": {"User-Agent": BROWSER_UA},
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -117,6 +216,45 @@ def _extract_info_sync(url: str) -> dict:
         }
 
 
+def _build_video_format(mode: str) -> tuple[str, list[str]]:
+    if mode == "720p":
+        fmt = (
+            "bestvideo[vcodec!=none][height<=720][vcodec~='^(avc|h264)']+bestaudio[acodec!=none][acodec~='^(mp4a|aac)']/"
+            "bestvideo[vcodec!=none][width<=720][vcodec~='^(avc|h264)']+bestaudio[acodec!=none]/"
+            "best[vcodec!=none][acodec!=none][height<=720][vcodec~='^(avc|h264)']/"
+            "best[vcodec!=none][acodec!=none][width<=720][vcodec~='^(avc|h264)']/"
+            "bestvideo[vcodec!=none][height<=720]+bestaudio[acodec!=none]/"
+            "best[vcodec!=none][acodec!=none][height<=720]/"
+            "best[vcodec!=none][acodec!=none][width<=720]/"
+            "bestvideo[vcodec!=none]+bestaudio[acodec!=none]/"
+            "best[vcodec!=none]"
+        )
+        sort_list = ["res:720", "vcodec:h264", "ext:mp4:m4a"]
+    elif mode == "best":
+        fmt = (
+            "bestvideo[vcodec!=none][vcodec~='^(avc|h264)']+bestaudio[acodec!=none]/"
+            "best[vcodec!=none][acodec!=none][vcodec~='^(avc|h264)']/"
+            "bestvideo[vcodec!=none]+bestaudio[acodec!=none]/"
+            "best[vcodec!=none]"
+        )
+        sort_list = ["res", "vcodec:h264", "ext:mp4:m4a"]
+    else:  # hd (1080p compatible mp4, works for both landscape and portrait 1080x1920)
+        fmt = (
+            "bestvideo[vcodec!=none][height<=1080][vcodec~='^(avc|h264)']+bestaudio[acodec!=none][acodec~='^(mp4a|aac)']/"
+            "bestvideo[vcodec!=none][width<=1080][vcodec~='^(avc|h264)']+bestaudio[acodec!=none]/"
+            "best[vcodec!=none][acodec!=none][height<=1080][vcodec~='^(avc|h264)']/"
+            "best[vcodec!=none][acodec!=none][width<=1080][vcodec~='^(avc|h264)']/"
+            "bestvideo[vcodec!=none][height<=1080]+bestaudio[acodec!=none]/"
+            "bestvideo[vcodec!=none][width<=1080]+bestaudio[acodec!=none]/"
+            "best[vcodec!=none][acodec!=none][height<=1080]/"
+            "best[vcodec!=none][acodec!=none][width<=1080]/"
+            "bestvideo[vcodec!=none]+bestaudio[acodec!=none]/"
+            "best[vcodec!=none]"
+        )
+        sort_list = ["res:1080", "vcodec:h264", "ext:mp4:m4a"]
+    return fmt, sort_list
+
+
 def _download_media_sync(url: str, mode: str, job_dir: Path) -> tuple[Path, str]:
     outtmpl = str(job_dir / "media.%(ext)s")
     base_opts = {
@@ -126,13 +264,7 @@ def _download_media_sync(url: str, mode: str, job_dir: Path) -> tuple[Path, str]
         "outtmpl": outtmpl,
         "socket_timeout": 30,
         "retries": 3,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            )
-        },
+        "http_headers": {"User-Agent": BROWSER_UA},
     }
 
     if mode == "mp3":
@@ -148,52 +280,52 @@ def _download_media_sync(url: str, mode: str, job_dir: Path) -> tuple[Path, str]
                 ],
             }
         )
-    elif mode == "720p":
-        base_opts.update(
-            {
-                "format": (
-                    "bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
-                    "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-                    "best[height<=720][ext=mp4]/best[height<=720]/best"
-                ),
-                "merge_output_format": "mp4",
-            }
-        )
-    elif mode == "best":
-        base_opts.update(
-            {
-                "format": (
-                    "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
-                    "bestvideo+bestaudio/best"
-                ),
-                "merge_output_format": "mp4",
-            }
-        )
-    else:  # hd (default 1080p mp4)
-        base_opts.update(
-            {
-                "format": (
-                    "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
-                    "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-                    "best[height<=1080][ext=mp4]/best[height<=1080]/best"
-                ),
-                "merge_output_format": "mp4",
-            }
-        )
+        with yt_dlp.YoutubeDL(base_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if "entries" in info and info["entries"]:
+                info = info["entries"][0]
+            title = sanitize_filename(info.get("title") or "audio")
+        files = [p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
+        if not files:
+            raise RuntimeError("Tải thất bại, không tìm thấy file âm thanh.")
+        files.sort(key=lambda p: p.stat().st_size, reverse=True)
+        return files[0], f"{title}.mp3"
 
-    with yt_dlp.YoutubeDL(base_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if "entries" in info and info["entries"]:
-            info = info["entries"][0]
-        title = sanitize_filename(info.get("title") or "video")
+    fmt, sort_list = _build_video_format(mode)
+    base_opts.update(
+        {
+            "format": fmt,
+            "format_sort": sort_list,
+            "merge_output_format": "mp4",
+        }
+    )
 
-    files = [p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
-    if not files:
-        raise RuntimeError("Tải thất bại, không tìm thấy file đầu ra.")
-    files.sort(key=lambda p: p.stat().st_size, reverse=True)
-    target = files[0]
-    ext = target.suffix.lstrip(".") or ("mp3" if mode == "mp3" else "mp4")
-    return target, f"{title}.{ext}"
+    title = "video"
+    raw_file: Path | None = None
+    try:
+        with yt_dlp.YoutubeDL(base_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if "entries" in info and info["entries"]:
+                info = info["entries"][0]
+            title = sanitize_filename(info.get("title") or "video")
+        files = [p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
+        if files:
+            files.sort(key=lambda p: p.stat().st_size, reverse=True)
+            raw_file = files[0]
+    except Exception:
+        raw_file = None
+
+    if raw_file is None or not _probe_streams(raw_file)[0]:
+        if "tiktok.com" in url.lower():
+            fallback = _download_tiktok_fallback(url, job_dir)
+            if fallback:
+                raw_file, title = fallback
+
+    if raw_file is None:
+        raise RuntimeError("Không tải được luồng video từ link này (có thể là bài đăng chỉ có ảnh và nhạc nền).")
+
+    final_file = _ensure_compatible_mp4(raw_file, job_dir)
+    return final_file, f"{title}.mp4"
 
 
 def cleanup_dir(path: Path) -> None:
@@ -242,7 +374,7 @@ async def download_video(
         file_path, download_name = await asyncio.to_thread(_download_media_sync, clean_url, mode, job_dir)
     except Exception as exc:
         cleanup_dir(job_dir)
-        raise HTTPException(status_code=400, detail=f"Không thể tải video: {str(exc)[:160]}")
+        raise HTTPException(status_code=400, detail=f"Không thể tải video: {str(exc)[:200]}")
 
     media_type = "audio/mpeg" if file_path.suffix.lower() == ".mp3" else "video/mp4"
     ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", download_name).strip("_") or f"video{file_path.suffix}"

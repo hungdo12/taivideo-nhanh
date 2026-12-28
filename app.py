@@ -29,7 +29,7 @@ BROWSER_UA = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
-app = FastAPI(title="AISmartDownload", version="1.1.0")
+app = FastAPI(title="AISmartDownload", version="1.1.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -278,19 +278,21 @@ def _build_video_format(mode: str) -> tuple[str, list[str]]:
             "bestvideo[vcodec!=none][width<=720][vcodec~='^(avc|h264)']+bestaudio[acodec!=none]/"
             "best[vcodec!=none][acodec!=none][height<=720][vcodec~='^(avc|h264)']/"
             "best[vcodec!=none][acodec!=none][width<=720][vcodec~='^(avc|h264)']/"
-            "bestvideo[vcodec!=none][height<=720]+bestaudio[acodec!=none]/"
-            "best[vcodec!=none][acodec!=none][height<=720]/"
-            "best[vcodec!=none][acodec!=none][width<=720]/"
-            "bestvideo[vcodec!=none]+bestaudio[acodec!=none]/"
-            "best[vcodec!=none]"
+            "best[ext=mp4][height>0][height<=720][acodec!=none]/"
+            "best[ext=mp4][height>0][width<=720][acodec!=none]/"
+            "bestvideo[vcodec!=none][height<=720]+bestaudio/"
+            "best[height>0][height<=720]/"
+            "best[height>0][width<=720]/"
+            "bestvideo+bestaudio/best[height>0]/best"
         )
         sort_list = ["res:720", "vcodec:h264", "ext:mp4:m4a"]
     elif mode == "best":
         fmt = (
             "bestvideo[vcodec!=none][vcodec~='^(avc|h264)']+bestaudio[acodec!=none]/"
             "best[vcodec!=none][acodec!=none][vcodec~='^(avc|h264)']/"
-            "bestvideo[vcodec!=none]+bestaudio[acodec!=none]/"
-            "best[vcodec!=none]"
+            "bestvideo[vcodec!=none]+bestaudio/"
+            "best[ext=mp4][height>0][acodec!=none]/"
+            "bestvideo+bestaudio/best[height>0]/best"
         )
         sort_list = ["res", "vcodec:h264", "ext:mp4:m4a"]
     else:
@@ -299,12 +301,13 @@ def _build_video_format(mode: str) -> tuple[str, list[str]]:
             "bestvideo[vcodec!=none][width<=1080][vcodec~='^(avc|h264)']+bestaudio[acodec!=none]/"
             "best[vcodec!=none][acodec!=none][height<=1080][vcodec~='^(avc|h264)']/"
             "best[vcodec!=none][acodec!=none][width<=1080][vcodec~='^(avc|h264)']/"
-            "bestvideo[vcodec!=none][height<=1080]+bestaudio[acodec!=none]/"
-            "bestvideo[vcodec!=none][width<=1080]+bestaudio[acodec!=none]/"
-            "best[vcodec!=none][acodec!=none][height<=1080]/"
-            "best[vcodec!=none][acodec!=none][width<=1080]/"
-            "bestvideo[vcodec!=none]+bestaudio[acodec!=none]/"
-            "best[vcodec!=none]"
+            "best[ext=mp4][height>0][height<=1080][acodec!=none]/"
+            "best[ext=mp4][height>0][width<=1080][acodec!=none]/"
+            "bestvideo[vcodec!=none][height<=1080]+bestaudio/"
+            "bestvideo[vcodec!=none][width<=1080]+bestaudio/"
+            "best[height>0][height<=1080]/"
+            "best[height>0][width<=1080]/"
+            "bestvideo+bestaudio/best[height>0]/best"
         )
         sort_list = ["res:1080", "vcodec:h264", "ext:mp4:m4a"]
     return fmt, sort_list
@@ -397,7 +400,7 @@ async def index():
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "version": "1.1.0"}
+    return {"status": "ok", "version": "1.1.1"}
 
 
 @app.post("/api/info")

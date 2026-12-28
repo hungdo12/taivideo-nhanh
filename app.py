@@ -56,6 +56,11 @@ def validate_url(raw_url: str) -> str:
     return url
 
 
+def is_tiktok_url(url: str) -> bool:
+    host = (urlparse(url).netloc or "").lower()
+    return "tiktok.com" in host
+
+
 def sanitize_filename(name: str, max_len: int = 80) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", name or "video").strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
@@ -95,8 +100,8 @@ def detect_platform(extractor: str, url: str) -> str:
     return extractor or "Video"
 
 
-def _probe_streams(file_path: Path) -> tuple[str | None, str | None]:
-    """Return (video_codec, audio_codec) using ffprobe."""
+def _probe_streams(file_path: Path | str) -> tuple[str | None, str | None, float]:
+    """Return (video_codec, audio_codec, duration_seconds) using ffprobe."""
     try:
         out = subprocess.check_output(
             [
@@ -104,7 +109,7 @@ def _probe_streams(file_path: Path) -> tuple[str | None, str | None]:
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_type,codec_name",
+                "stream=codec_type,codec_name:format=duration",
                 "-of",
                 "json",
                 str(file_path),
@@ -122,17 +127,18 @@ def _probe_streams(file_path: Path) -> tuple[str | None, str | None]:
                 vcodec = sname
             elif stype == "audio" and not acodec:
                 acodec = sname
-        return vcodec, acodec
+        dur = float((data.get("format") or {}).get("duration") or 0)
+        return vcodec, acodec, dur
     except Exception:
-        return None, None
+        return None, None, 0.0
 
 
 def _ensure_compatible_mp4(src_path: Path, job_dir: Path) -> Path:
     """Ensure the downloaded video has a real video stream encoded in universal H.264 + AAC."""
-    vcodec, acodec = _probe_streams(src_path)
+    vcodec, acodec, _ = _probe_streams(src_path)
     if not vcodec:
         raise RuntimeError(
-            "Link này không có luồng video (thường là bài đăng ảnh + nhạc nền của TikTok)."
+            "Link này không có luồng video (thường là bài đăng ảnh + nhạc nền)."
         )
 
     need_v_transcode = vcodec != "h264"
@@ -152,7 +158,7 @@ def _ensure_compatible_mp4(src_path: Path, job_dir: Path) -> Path:
         "0:a?",
     ]
     if need_v_transcode:
-        cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"])
+        cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"])
     else:
         cmd.extend(["-c:v", "copy"])
 
@@ -168,38 +174,87 @@ def _ensure_compatible_mp4(src_path: Path, job_dir: Path) -> Path:
     return out_path
 
 
-def _download_tiktok_fallback(url: str, job_dir: Path) -> tuple[Path, str] | None:
-    """Fallback via TikWM API for TikTok links when yt-dlp fails or hits photo posts."""
+def _fetch_tikwm(url: str) -> dict | None:
     try:
         api_url = "https://www.tikwm.com/api/?hd=1&url=" + urllib.parse.quote(url, safe="")
         req = urllib.request.Request(api_url, headers={"User-Agent": BROWSER_UA})
         with urllib.request.urlopen(req, timeout=15) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-        if payload.get("code") != 0 or not payload.get("data"):
-            return None
-        data = payload["data"]
-        video_url = data.get("hdplay") or data.get("play") or data.get("wmplay")
-        if not video_url or data.get("images"):
-            return None
-        out_path = job_dir / "tikwm.mp4"
-        vreq = urllib.request.Request(video_url, headers={"User-Agent": BROWSER_UA})
-        with urllib.request.urlopen(vreq, timeout=45) as vresp, out_path.open("wb") as f:
-            shutil.copyfileobj(vresp, f)
-        title = sanitize_filename(data.get("title") or "tiktok_video")
-        return out_path, title
+        if payload.get("code") == 0 and payload.get("data"):
+            return payload["data"]
     except Exception:
+        pass
+    return None
+
+
+def _download_tiktok_tikwm(url: str, mode: str, job_dir: Path) -> tuple[Path, str] | None:
+    data = _fetch_tikwm(url)
+    if not data:
+        return None
+    if data.get("images"):
+        raise RuntimeError("Bài đăng TikTok này là dạng slide ảnh + nhạc nền, không phải video.")
+
+    play_url = data.get("play")
+    hdplay_url = data.get("hdplay")
+    wmplay_url = data.get("wmplay")
+    chosen_url = None
+
+    if mode == "best":
+        chosen_url = hdplay_url or play_url or wmplay_url
+    elif mode == "720p":
+        chosen_url = play_url or hdplay_url or wmplay_url
+    else:  # hd: prefer H.264 stream so desktop/mobile/browser always plays video without heavy transcode
+        if hdplay_url:
+            vcodec, _, dur = _probe_streams(hdplay_url)
+            if vcodec == "h264" or (vcodec and dur and dur <= 25):
+                chosen_url = hdplay_url
+        if not chosen_url:
+            chosen_url = play_url or hdplay_url or wmplay_url
+
+    if not chosen_url:
         return None
 
+    out_path = job_dir / "tikwm.mp4"
+    vreq = urllib.request.Request(chosen_url, headers={"User-Agent": BROWSER_UA})
+    with urllib.request.urlopen(vreq, timeout=60) as vresp, out_path.open("wb") as f:
+        shutil.copyfileobj(vresp, f)
+    title = sanitize_filename(data.get("title") or "tiktok_video")
+    return out_path, title
 
-def _extract_info_sync(url: str) -> dict:
-    ydl_opts = {
+
+def _common_ydl_opts(use_yt_fallback: bool = False) -> dict:
+    opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "skip_download": True,
-        "socket_timeout": 20,
+        "socket_timeout": 25,
         "http_headers": {"User-Agent": BROWSER_UA},
     }
+    if use_yt_fallback:
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["tv", "mweb", "android_vr"],
+            }
+        }
+    return opts
+
+
+def _extract_info_sync(url: str) -> dict:
+    if is_tiktok_url(url):
+        tikwm = _fetch_tikwm(url)
+        if tikwm:
+            author = tikwm.get("author") or {}
+            return {
+                "title": tikwm.get("title") or "Video TikTok",
+                "thumbnail": tikwm.get("cover") or tikwm.get("origin_cover") or "",
+                "duration": format_duration(tikwm.get("duration")),
+                "uploader": author.get("nickname") or author.get("unique_id") or "",
+                "platform": "TikTok",
+                "webpage_url": url,
+            }
+
+    ydl_opts = _common_ydl_opts()
+    ydl_opts["skip_download"] = True
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
         if not info:
@@ -238,7 +293,7 @@ def _build_video_format(mode: str) -> tuple[str, list[str]]:
             "best[vcodec!=none]"
         )
         sort_list = ["res", "vcodec:h264", "ext:mp4:m4a"]
-    else:  # hd (1080p compatible mp4, works for both landscape and portrait 1080x1920)
+    else:
         fmt = (
             "bestvideo[vcodec!=none][height<=1080][vcodec~='^(avc|h264)']+bestaudio[acodec!=none][acodec~='^(mp4a|aac)']/"
             "bestvideo[vcodec!=none][width<=1080][vcodec~='^(avc|h264)']+bestaudio[acodec!=none]/"
@@ -257,15 +312,8 @@ def _build_video_format(mode: str) -> tuple[str, list[str]]:
 
 def _download_media_sync(url: str, mode: str, job_dir: Path) -> tuple[Path, str]:
     outtmpl = str(job_dir / "media.%(ext)s")
-    base_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "outtmpl": outtmpl,
-        "socket_timeout": 30,
-        "retries": 3,
-        "http_headers": {"User-Agent": BROWSER_UA},
-    }
+    base_opts = _common_ydl_opts()
+    base_opts.update({"outtmpl": outtmpl, "retries": 3})
 
     if mode == "mp3":
         base_opts.update(
@@ -291,6 +339,14 @@ def _download_media_sync(url: str, mode: str, job_dir: Path) -> tuple[Path, str]
         files.sort(key=lambda p: p.stat().st_size, reverse=True)
         return files[0], f"{title}.mp3"
 
+    # For TikTok video downloads, try TikWM first to avoid yt-dlp audio-only fallback & HEVC issues
+    if is_tiktok_url(url):
+        tikwm_res = _download_tiktok_tikwm(url, mode, job_dir)
+        if tikwm_res:
+            raw_file, title = tikwm_res
+            final_file = _ensure_compatible_mp4(raw_file, job_dir)
+            return final_file, f"{title}.mp4"
+
     fmt, sort_list = _build_video_format(mode)
     base_opts.update(
         {
@@ -300,30 +356,31 @@ def _download_media_sync(url: str, mode: str, job_dir: Path) -> tuple[Path, str]
         }
     )
 
-    title = "video"
-    raw_file: Path | None = None
     try:
         with yt_dlp.YoutubeDL(base_opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
-            title = sanitize_filename(info.get("title") or "video")
-        files = [p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
-        if files:
-            files.sort(key=lambda p: p.stat().st_size, reverse=True)
-            raw_file = files[0]
     except Exception:
-        raw_file = None
+        fallback_opts = _common_ydl_opts(use_yt_fallback=True)
+        fallback_opts.update(
+            {
+                "outtmpl": outtmpl,
+                "retries": 3,
+                "format": fmt,
+                "format_sort": sort_list,
+                "merge_output_format": "mp4",
+            }
+        )
+        with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+    if "entries" in info and info["entries"]:
+        info = info["entries"][0]
+    title = sanitize_filename(info.get("title") or "video")
 
-    if raw_file is None or not _probe_streams(raw_file)[0]:
-        if "tiktok.com" in url.lower():
-            fallback = _download_tiktok_fallback(url, job_dir)
-            if fallback:
-                raw_file, title = fallback
-
-    if raw_file is None:
-        raise RuntimeError("Không tải được luồng video từ link này (có thể là bài đăng chỉ có ảnh và nhạc nền).")
-
+    files = [p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
+    if not files:
+        raise RuntimeError("Tải thất bại, không tìm thấy file video đầu ra.")
+    files.sort(key=lambda p: p.stat().st_size, reverse=True)
+    raw_file = files[0]
     final_file = _ensure_compatible_mp4(raw_file, job_dir)
     return final_file, f"{title}.mp4"
 
@@ -340,7 +397,7 @@ async def index():
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "version": "1.1.0"}
 
 
 @app.post("/api/info")

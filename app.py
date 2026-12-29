@@ -35,7 +35,11 @@ BROWSER_UA = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
-app = FastAPI(title="AISmartDownload", version="1.2.0")
+# Short-lived in-memory cache so info -> download does not hit TikWM twice
+TIKWM_CACHE: dict[str, tuple[float, dict]] = {}
+TIKWM_CACHE_TTL = 180.0
+
+app = FastAPI(title="AISmartDownload", version="1.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -155,20 +159,18 @@ def _probe_streams(file_path: Path | str) -> tuple[str | None, str | None, float
         return None, None, 0.0
 
 
-def _ensure_compatible_mp4(src_path: Path, job_dir: Path) -> Path:
-    """Ensure the downloaded video has a real video stream encoded in universal H.264 + AAC."""
+def _ensure_valid_mp4(src_path: Path, job_dir: Path) -> Path:
+    """Verify real video stream exists and remux to faststart MP4 without heavy CPU re-encoding."""
     vcodec, acodec, _ = _probe_streams(src_path)
     if not vcodec:
         raise RuntimeError(
             "Link này không có luồng video (thường là bài đăng ảnh + nhạc nền)."
         )
 
-    need_v_transcode = vcodec != "h264"
-    need_a_transcode = bool(acodec) and acodec not in ("aac", "mp3")
-    if not need_v_transcode and not need_a_transcode and src_path.suffix.lower() == ".mp4":
+    if src_path.suffix.lower() == ".mp4":
         return src_path
 
-    out_path = job_dir / "compatible.mp4"
+    out_path = job_dir / "output.mp4"
     cmd = [
         "ffmpeg",
         "-y",
@@ -178,22 +180,16 @@ def _ensure_compatible_mp4(src_path: Path, job_dir: Path) -> Path:
         "0:v:0",
         "-map",
         "0:a?",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(out_path),
     ]
-    if need_v_transcode:
-        cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"])
-    else:
-        cmd.extend(["-c:v", "copy"])
-
-    if need_a_transcode:
-        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
-    else:
-        cmd.extend(["-c:a", "copy"])
-
-    cmd.extend(["-movflags", "+faststart", str(out_path)])
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
-    if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-        raise RuntimeError("Lỗi xử lý định dạng video sang MP4 chuẩn.")
-    return out_path
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
+        return out_path
+    return src_path
 
 
 def _http_post_json(endpoint: str, form_data: dict, timeout: int = 15) -> dict | None:
@@ -224,12 +220,24 @@ def _download_binary(url: str, dest: Path, timeout: int = 60) -> None:
 
 
 def _fetch_tikwm(url: str) -> dict | None:
-    # TikWM free tier limits 1 req/s per IP; retry once on rate-limit response
+    now = time.time()
+    cached = TIKWM_CACHE.get(url)
+    if cached and (now - cached[0]) < TIKWM_CACHE_TTL:
+        return cached[1]
+
+    # Prune expired cache entries
+    if len(TIKWM_CACHE) > 200:
+        for k in list(TIKWM_CACHE.keys()):
+            if (now - TIKWM_CACHE[k][0]) >= TIKWM_CACHE_TTL:
+                TIKWM_CACHE.pop(k, None)
+
     for attempt in range(2):
         try:
             payload = _http_post_json("https://www.tikwm.com/api/", {"url": url, "hd": "1"}, timeout=15)
             if payload and payload.get("code") == 0 and payload.get("data"):
-                return payload["data"]
+                data = payload["data"]
+                TIKWM_CACHE[url] = (now, data)
+                return data
             msg = str((payload or {}).get("msg") or "").lower()
             if "limit" in msg and attempt == 0:
                 time.sleep(1.2)
@@ -267,19 +275,13 @@ def _download_tiktok_api(url: str, mode: str, job_dir: Path) -> tuple[Path, str]
         play_url = data.get("play")
         hdplay_url = data.get("hdplay")
         wmplay_url = data.get("wmplay")
-        chosen_url = None
 
+        # For HD / 720p, use TikWM `play` (pre-encoded H.264 + AAC, fast & universally playable).
+        # For `best` (Chat Luong Goc), use `hdplay` directly without slow server-side transcoding.
         if mode == "best":
             chosen_url = hdplay_url or play_url or wmplay_url
-        elif mode == "720p":
-            chosen_url = play_url or hdplay_url or wmplay_url
         else:
-            if hdplay_url:
-                vcodec, _, dur = _probe_streams(hdplay_url)
-                if vcodec == "h264" or (vcodec and dur and dur <= 25):
-                    chosen_url = hdplay_url
-            if not chosen_url:
-                chosen_url = play_url or hdplay_url or wmplay_url
+            chosen_url = play_url or hdplay_url or wmplay_url
 
         if chosen_url:
             out_path = job_dir / "tikwm.mp4"
@@ -440,7 +442,7 @@ def _download_media_sync(url: str, mode: str, job_dir: Path) -> tuple[Path, str]
         tt_res = _download_tiktok_api(url, mode, job_dir)
         if tt_res:
             raw_file, title = tt_res
-            final_file = _ensure_compatible_mp4(raw_file, job_dir)
+            final_file = _ensure_valid_mp4(raw_file, job_dir)
             return final_file, f"{title}.mp4"
 
     fmt, sort_list = _build_video_format(mode)
@@ -477,7 +479,7 @@ def _download_media_sync(url: str, mode: str, job_dir: Path) -> tuple[Path, str]
         raise RuntimeError("Tải thất bại, không tìm thấy file video đầu ra.")
     files.sort(key=lambda p: p.stat().st_size, reverse=True)
     raw_file = files[0]
-    final_file = _ensure_compatible_mp4(raw_file, job_dir)
+    final_file = _ensure_valid_mp4(raw_file, job_dir)
     return final_file, f"{title}.mp4"
 
 
@@ -493,7 +495,7 @@ async def index():
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "version": "1.2.0"}
+    return {"status": "ok", "version": "1.3.0"}
 
 
 @app.post("/api/info")

@@ -458,8 +458,11 @@
         showStatus("info", "Đang xử lý và chuẩn bị file tải về máy (có thể mất vài giây)...", true);
 
         try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 90000);
           const downloadUrl = `/api/download?url=${encodeURIComponent(currentUrl)}&mode=${encodeURIComponent(mode)}`;
-          const res = await fetch(downloadUrl);
+          const res = await fetch(downloadUrl, { signal: controller.signal });
+          clearTimeout(timer);
           if (!res.ok) {
             let errText = "Tải file thất bại.";
             try {
@@ -491,7 +494,10 @@
 
           showStatus("success", "Đã tải xong! Kiểm tra thư mục Tải xuống (Downloads) trên máy.");
         } catch (err) {
-          showStatus("error", err.message || "Không thể tải video này.");
+          const msg = err.name === "AbortError"
+            ? "Quá thời gian xử lý (90s). Hãy thử lại hoặc chọn bản nhẹ 720p."
+            : (err.message || "Không thể tải video này.");
+          showStatus("error", msg);
         } finally {
           dlButtons.forEach((b) => (b.disabled = false));
         }

@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -18,6 +19,11 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
+try:
+    from curl_cffi import requests as cfreq
+except Exception:
+    cfreq = None
+
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 TEMP_ROOT = Path(tempfile.gettempdir()) / "multi_video_dl_cache"
@@ -29,7 +35,7 @@ BROWSER_UA = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
-app = FastAPI(title="AISmartDownload", version="1.1.1")
+app = FastAPI(title="AISmartDownload", version="1.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -58,7 +64,7 @@ def validate_url(raw_url: str) -> str:
 
 def is_tiktok_url(url: str) -> bool:
     host = (urlparse(url).netloc or "").lower()
-    return "tiktok.com" in host
+    return "tiktok.com" in host or "tiktokv.com" in host
 
 
 def sanitize_filename(name: str, max_len: int = 80) -> str:
@@ -98,6 +104,22 @@ def detect_platform(extractor: str, url: str) -> str:
     if "threads" in ext or "threads" in host:
         return "Threads"
     return extractor or "Video"
+
+
+def format_friendly_error(exc: Exception) -> str:
+    msg = str(exc)
+    low = msg.lower()
+    if "private video" in low or "sign in" in low or "login" in low or "10216" in msg or "10222" in msg:
+        return "Video này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập nên không thể tải."
+    if "10240" in msg or "not available" in low or "removed" in low or "deleted" in low:
+        return "Video này đã bị xóa, ẩn hoặc bị hạn chế khu vực nên không lấy được."
+    if "10204" in msg or "blocked" in low:
+        return "Nền tảng nguồn đang tạm chặn truy cập từ máy chủ đối với video này."
+    if "unsupported url" in low:
+        return "Link này chưa được hỗ trợ hoặc không phải link video công khai."
+    if "slide ảnh" in low or "luồng video" in low:
+        return msg
+    return f"Không thể xử lý link này ({msg[:120]})."
 
 
 def _probe_streams(file_path: Path | str) -> tuple[str | None, str | None, float]:
@@ -174,52 +196,107 @@ def _ensure_compatible_mp4(src_path: Path, job_dir: Path) -> Path:
     return out_path
 
 
+def _http_post_json(endpoint: str, form_data: dict, timeout: int = 15) -> dict | None:
+    if cfreq is not None:
+        resp = cfreq.post(endpoint, data=form_data, impersonate="chrome", timeout=timeout)
+        if resp.status_code == 200:
+            return resp.json()
+        return None
+    body = urllib.parse.urlencode(form_data).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={"User-Agent": BROWSER_UA, "Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _download_binary(url: str, dest: Path, timeout: int = 60) -> None:
+    if cfreq is not None:
+        resp = cfreq.get(url, impersonate="chrome", timeout=timeout)
+        resp.raise_for_status()
+        dest.write_bytes(resp.content)
+        return
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as f:
+        shutil.copyfileobj(resp, f)
+
+
 def _fetch_tikwm(url: str) -> dict | None:
+    # TikWM free tier limits 1 req/s per IP; retry once on rate-limit response
+    for attempt in range(2):
+        try:
+            payload = _http_post_json("https://www.tikwm.com/api/", {"url": url, "hd": "1"}, timeout=15)
+            if payload and payload.get("code") == 0 and payload.get("data"):
+                return payload["data"]
+            msg = str((payload or {}).get("msg") or "").lower()
+            if "limit" in msg and attempt == 0:
+                time.sleep(1.2)
+                continue
+            break
+        except Exception:
+            if attempt == 0:
+                time.sleep(1.0)
+    return None
+
+
+def _fetch_tikmate(url: str) -> dict | None:
     try:
-        api_url = "https://www.tikwm.com/api/?hd=1&url=" + urllib.parse.quote(url, safe="")
-        req = urllib.request.Request(api_url, headers={"User-Agent": BROWSER_UA})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        if payload.get("code") == 0 and payload.get("data"):
-            return payload["data"]
+        payload = _http_post_json("https://api.tikmate.app/api/lookup", {"url": url}, timeout=15)
+        if payload and payload.get("success") and payload.get("token") and payload.get("id"):
+            dl_url = f"https://tikmate.app/download/{payload['token']}/{payload['id']}.mp4?hd=1"
+            return {
+                "title": f"TikTok {payload['id']}",
+                "thumbnail": "",
+                "duration": "",
+                "uploader": payload.get("author_name") or payload.get("author_id") or "",
+                "download_url": dl_url,
+            }
     except Exception:
         pass
     return None
 
 
-def _download_tiktok_tikwm(url: str, mode: str, job_dir: Path) -> tuple[Path, str] | None:
+def _download_tiktok_api(url: str, mode: str, job_dir: Path) -> tuple[Path, str] | None:
     data = _fetch_tikwm(url)
-    if not data:
-        return None
-    if data.get("images"):
-        raise RuntimeError("Bài đăng TikTok này là dạng slide ảnh + nhạc nền, không phải video.")
+    if data:
+        if data.get("images"):
+            raise RuntimeError("Bài đăng TikTok này là dạng slide ảnh + nhạc nền, không phải video.")
 
-    play_url = data.get("play")
-    hdplay_url = data.get("hdplay")
-    wmplay_url = data.get("wmplay")
-    chosen_url = None
+        play_url = data.get("play")
+        hdplay_url = data.get("hdplay")
+        wmplay_url = data.get("wmplay")
+        chosen_url = None
 
-    if mode == "best":
-        chosen_url = hdplay_url or play_url or wmplay_url
-    elif mode == "720p":
-        chosen_url = play_url or hdplay_url or wmplay_url
-    else:  # hd: prefer H.264 stream so desktop/mobile/browser always plays video without heavy transcode
-        if hdplay_url:
-            vcodec, _, dur = _probe_streams(hdplay_url)
-            if vcodec == "h264" or (vcodec and dur and dur <= 25):
-                chosen_url = hdplay_url
-        if not chosen_url:
+        if mode == "best":
+            chosen_url = hdplay_url or play_url or wmplay_url
+        elif mode == "720p":
             chosen_url = play_url or hdplay_url or wmplay_url
+        else:
+            if hdplay_url:
+                vcodec, _, dur = _probe_streams(hdplay_url)
+                if vcodec == "h264" or (vcodec and dur and dur <= 25):
+                    chosen_url = hdplay_url
+            if not chosen_url:
+                chosen_url = play_url or hdplay_url or wmplay_url
 
-    if not chosen_url:
-        return None
+        if chosen_url:
+            out_path = job_dir / "tikwm.mp4"
+            _download_binary(chosen_url, out_path, timeout=60)
+            if out_path.exists() and out_path.stat().st_size > 1024:
+                title = sanitize_filename(data.get("title") or "tiktok_video")
+                return out_path, title
 
-    out_path = job_dir / "tikwm.mp4"
-    vreq = urllib.request.Request(chosen_url, headers={"User-Agent": BROWSER_UA})
-    with urllib.request.urlopen(vreq, timeout=60) as vresp, out_path.open("wb") as f:
-        shutil.copyfileobj(vresp, f)
-    title = sanitize_filename(data.get("title") or "tiktok_video")
-    return out_path, title
+    mate = _fetch_tikmate(url)
+    if mate:
+        out_path = job_dir / "tikmate.mp4"
+        _download_binary(mate["download_url"], out_path, timeout=60)
+        if out_path.exists() and out_path.stat().st_size > 1024:
+            title = sanitize_filename(mate.get("title") or "tiktok_video")
+            return out_path, title
+
+    return None
 
 
 def _common_ydl_opts(use_yt_fallback: bool = False) -> dict:
@@ -252,23 +329,40 @@ def _extract_info_sync(url: str) -> dict:
                 "platform": "TikTok",
                 "webpage_url": url,
             }
+        mate = _fetch_tikmate(url)
+        if mate:
+            return {
+                "title": mate["title"],
+                "thumbnail": mate["thumbnail"],
+                "duration": mate["duration"],
+                "uploader": mate["uploader"],
+                "platform": "TikTok",
+                "webpage_url": url,
+            }
 
     ydl_opts = _common_ydl_opts()
     ydl_opts["skip_download"] = True
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-        if not info:
-            raise RuntimeError("Không lấy được thông tin video.")
-        if "entries" in info and info["entries"]:
-            info = info["entries"][0]
-        return {
-            "title": info.get("title") or "Video",
-            "thumbnail": info.get("thumbnail") or "",
-            "duration": format_duration(info.get("duration")),
-            "uploader": info.get("uploader") or info.get("channel") or "",
-            "platform": detect_platform(info.get("extractor_key") or info.get("extractor") or "", url),
-            "webpage_url": info.get("webpage_url") or url,
-        }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception:
+        ydl_fb = _common_ydl_opts(use_yt_fallback=True)
+        ydl_fb["skip_download"] = True
+        with yt_dlp.YoutubeDL(ydl_fb) as ydl:
+            info = ydl.extract_info(url, download=False)
+
+    if not info:
+        raise RuntimeError("Không lấy được thông tin video.")
+    if "entries" in info and info["entries"]:
+        info = info["entries"][0]
+    return {
+        "title": info.get("title") or "Video",
+        "thumbnail": info.get("thumbnail") or "",
+        "duration": format_duration(info.get("duration")),
+        "uploader": info.get("uploader") or info.get("channel") or "",
+        "platform": detect_platform(info.get("extractor_key") or info.get("extractor") or "", url),
+        "webpage_url": info.get("webpage_url") or url,
+    }
 
 
 def _build_video_format(mode: str) -> tuple[str, list[str]]:
@@ -342,11 +436,10 @@ def _download_media_sync(url: str, mode: str, job_dir: Path) -> tuple[Path, str]
         files.sort(key=lambda p: p.stat().st_size, reverse=True)
         return files[0], f"{title}.mp3"
 
-    # For TikTok video downloads, try TikWM first to avoid yt-dlp audio-only fallback & HEVC issues
     if is_tiktok_url(url):
-        tikwm_res = _download_tiktok_tikwm(url, mode, job_dir)
-        if tikwm_res:
-            raw_file, title = tikwm_res
+        tt_res = _download_tiktok_api(url, mode, job_dir)
+        if tt_res:
+            raw_file, title = tt_res
             final_file = _ensure_compatible_mp4(raw_file, job_dir)
             return final_file, f"{title}.mp4"
 
@@ -400,7 +493,7 @@ async def index():
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "version": "1.1.1"}
+    return {"status": "ok", "version": "1.2.0"}
 
 
 @app.post("/api/info")
@@ -412,14 +505,7 @@ async def get_video_info(payload: InfoRequest):
     except HTTPException:
         raise
     except Exception as exc:
-        msg = str(exc)
-        if "Private video" in msg or "Sign in" in msg or "login" in msg.lower():
-            detail = "Video này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập nên không thể tải."
-        elif "Unsupported URL" in msg:
-            detail = "Link này chưa được hỗ trợ hoặc không phải link video công khai."
-        else:
-            detail = f"Không lấy được video. Hãy kiểm tra lại link ({msg[:140]})."
-        raise HTTPException(status_code=400, detail=detail)
+        raise HTTPException(status_code=400, detail=format_friendly_error(exc))
 
 
 @app.get("/api/download")
@@ -434,7 +520,7 @@ async def download_video(
         file_path, download_name = await asyncio.to_thread(_download_media_sync, clean_url, mode, job_dir)
     except Exception as exc:
         cleanup_dir(job_dir)
-        raise HTTPException(status_code=400, detail=f"Không thể tải video: {str(exc)[:200]}")
+        raise HTTPException(status_code=400, detail=format_friendly_error(exc))
 
     media_type = "audio/mpeg" if file_path.suffix.lower() == ".mp3" else "video/mp4"
     ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", download_name).strip("_") or f"video{file_path.suffix}"
